@@ -38,9 +38,12 @@ LMMNN(mode="glmm").fit(X, y01, groups=df[["school", "teacher"]])   # crossed: La
 
 With one grouping variable the GLMM loss uses Gauss-Hermite quadrature as in the paper. With several crossed
 grouping variables it uses the Laplace approximation (the quantity `lme4::glmer(nAGQ = 1)` maximises; tested
-against glmer) and the random effects are conditional modes. As with the LMM, the loss is evaluated per minibatch:
-variance components of grouping variables that are spread thinly across minibatches tend to be underestimated,
-while predictions still benefit; larger `batch_size` reduces this.
+against glmer) and the random effects are conditional modes. The loss is evaluated per minibatch, and with crossed
+binary-outcome effects the estimated variance components are biased downward when `batch_size` is small (a level
+then has few observations in any one batch); larger batches reduce the bias for the grouping variable the data
+are sorted by (the first one). Predictions are much less sensitive: in a simulation with true variances 0.76 and
+2.15 (lme4 full-data fit 0.83, 2.09), batch size 100 converged to 0.51 and 1.52 and batch size 1000 gave 0.83 for
+the first variable, with test AUC 0.82 in both cases versus 0.66 when only one random effect was modelled.
 
 `LMMNN` wraps the `NLL` Keras layer (`from lmmnn import NLL`), which can also be used directly in custom
 architectures. The research functions used for the papers (`lmmnn.nn.reg_nn_lmm`, also covering the
