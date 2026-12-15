@@ -9,16 +9,18 @@ lmmnn.simulation.simulation(), so one failing method does not hide others.
     python tools/smoke_configs.py conf_files/conf_glmm.yaml --exp lmmnn
     python tools/smoke_configs.py --skip dkl svdkl   # e.g. without gpytorch
 
+Each case runs in its own subprocess, so memory TensorFlow does not release
+between fits cannot accumulate (a single process was OOM-killed on CI).
 Exits non-zero if anything fails.
 """
 import argparse
 import copy
 import glob
 import os
+import subprocess
 import sys
 import tempfile
 import time
-import traceback
 import warnings
 
 import yaml
@@ -51,11 +53,20 @@ def cases(conf_files):
     for conf in conf_files:
         params = shrink(yaml.safe_load(open(conf)))
         name = os.path.basename(conf)
-        yield name, params
+        yield conf, name, False, params
         if params['mode'] == 'intercepts' and name == 'conf_random_intercepts.yaml':
             nl = copy.deepcopy(params)
             nl.update(Z_non_linear=True, Z_embed_dim_pct=10)
-            yield name + '[Z_non_linear]', nl
+            yield conf, name + '[Z_non_linear]', True, nl
+
+
+def run_one(conf, exp, z_non_linear):
+    """Child process: run a single (config, method) case."""
+    params = shrink(yaml.safe_load(open(conf)))
+    if z_non_linear:
+        params.update(Z_non_linear=True, Z_embed_dim_pct=10)
+    params['exp_types'] = [exp]
+    simulation(os.path.join(tempfile.mkdtemp(), 'res.csv'), params)
 
 
 def main():
@@ -63,25 +74,30 @@ def main():
     ap.add_argument('confs', nargs='*')
     ap.add_argument('--exp', nargs='*', help='only these exp_types')
     ap.add_argument('--skip', nargs='*', default=[], help='skip these exp_types')
+    ap.add_argument('--run-one', nargs=3, metavar=('CONF', 'EXP', 'Z_NON_LINEAR'), help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.run_one:
+        conf, exp, znl = args.run_one
+        run_one(conf, exp, znl == '1')
+        return
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     confs = args.confs or sorted(glob.glob(os.path.join(root, 'conf_files', '*.yaml')))
-    failures, out_dir = [], tempfile.mkdtemp()
-    for name, params in cases(confs):
+    failures = []
+    for conf, name, znl, params in cases(confs):
         for exp in params['exp_types']:
             if (args.exp and exp not in args.exp) or exp in args.skip:
                 continue
-            if params['Z_non_linear'] and exp != 'lmmnn':
+            if znl and exp != 'lmmnn':
                 continue
-            p = dict(params, exp_types=[exp])
             t0 = time.time()
-            try:
-                simulation(os.path.join(out_dir, 'res.csv'), p)
+            proc = subprocess.run([sys.executable, os.path.abspath(__file__), '--run-one', conf, exp, '1' if znl else '0'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if proc.returncode == 0:
                 print('OK    %-50s %-10s %5.1fs' % (name, exp, time.time() - t0), flush=True)
-            except Exception as e:  # noqa: BLE001
+            else:
                 failures.append((name, exp))
-                print('FAIL  %-50s %-10s %s' % (name, exp, repr(e)[:200]), flush=True)
-                traceback.print_exc(limit=-4)
+                print('FAIL  %-50s %-10s exit %d' % (name, exp, proc.returncode), flush=True)
+                print('\n'.join(proc.stdout.splitlines()[-25:]), flush=True)
     print('\n%d failure(s)' % len(failures))
     for f in failures:
         print('  ', *f)
