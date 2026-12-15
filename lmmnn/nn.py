@@ -16,7 +16,10 @@ from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import Dense, Dropout, Embedding, Concatenate, Reshape, Input, Masking, LSTM, Conv2D, MaxPool2D, Flatten
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau, CSVLogger
 from tensorflow.keras import Model
-import torch
+try:
+    import torch
+except ImportError:  # only needed for the DKL / SVDKL baselines
+    torch = None
 
 from lmmnn.utils import NNResult, get_dummies
 from lmmnn.callbacks import LogEstParams, EarlyStoppingWithSigmasConvergence
@@ -30,9 +33,25 @@ except Exception:
     pass
 
 
+def _as_input(a, dtype=None):
+    """Keras 3 retraces badly when a model is called with inputs of varying
+    rank/type (e.g. pandas Series then ndarray), so always feed 2-D ndarrays."""
+    a = np.asarray(a)
+    if a.ndim == 1:
+        a = a.reshape(-1, 1)
+    if dtype is not None:
+        a = a.astype(dtype)
+    elif np.issubdtype(a.dtype, np.floating):
+        a = a.astype(np.float32)
+    return a
+
+
 def add_layers_sequential(model, n_neurons, dropout, activation, input_dim):
+    # an explicit Input gives the model a defined .input (Keras 3 needs it for
+    # MeNet's feature-map sub-model) and replaces the deprecated input_dim argument
+    model.add(Input(shape=(input_dim,)))
     if len(n_neurons) > 0:
-        model.add(Dense(n_neurons[0], input_dim=input_dim, activation=activation))
+        model.add(Dense(n_neurons[0], activation=activation))
         if dropout is not None and len(dropout) > 0:
             model.add(Dropout(dropout[0]))
         for i in range(1, len(n_neurons) - 1):
@@ -45,7 +64,7 @@ def add_layers_sequential(model, n_neurons, dropout, activation, input_dim):
 
 def add_layers_functional(X_input, n_neurons, dropout, activation, input_dim):
     if len(n_neurons) > 0:
-        x = Dense(n_neurons[0], input_dim=input_dim, activation=activation)(X_input)
+        x = Dense(n_neurons[0], activation=activation)(X_input)
         if dropout is not None and len(dropout) > 0:
             x = Dropout(dropout[0])(x)
         for i in range(1, len(n_neurons) - 1):
@@ -63,8 +82,8 @@ def process_one_hot_encoding(X_train, X_test, x_cols):
     X_train_new = X_train[x_cols]
     X_test_new = X_test[x_cols]
     for z_col in z_cols:
-        X_train_ohe = pd.get_dummies(X_train[z_col])
-        X_test_ohe = pd.get_dummies(X_test[z_col])
+        X_train_ohe = pd.get_dummies(X_train[z_col], dtype=np.uint8)  # pandas 2 default is bool
+        X_test_ohe = pd.get_dummies(X_test[z_col], dtype=np.uint8)
         X_test_cols_in_train = set(X_test_ohe.columns).intersection(X_train_ohe.columns)
         X_train_cols_not_in_test = set(X_train_ohe.columns).difference(X_test_ohe.columns)
         X_test_comp = pd.DataFrame(np.zeros((X_test.shape[0], len(X_train_cols_not_in_test))),
@@ -193,7 +212,7 @@ def reg_nn_cnn(X_train, X_test, y_train, y_test, qs, x_cols, batch_size, epochs,
     
     cnn_in = Input((resolution, resolution, 1))
     cnn_out = add_layers_cnn(cnn_in)
-    mlp_in = Input(len(x_cols_mlp))
+    mlp_in = Input(shape=(len(x_cols_mlp),))
     mlp_out = add_layers_functional(mlp_in, n_neurons, dropout, activation, len(x_cols_mlp))
     concat = Concatenate()([mlp_out, cnn_out])
     output = Dense(1, activation=last_layer_activation)(concat)
@@ -245,7 +264,7 @@ def reg_nn_dkl(X_train, X_test, y_train, y_test, qs, x_cols, batch_size, epochs,
     mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model)
 
     def train():
-        best_val_loss = np.Inf
+        best_val_loss = np.inf
         es_counter = 0
         train_losses = []
         val_losses = []
@@ -363,7 +382,7 @@ def reg_nn_svdkl(X_train, X_test, y_train, y_test, qs, x_cols, batch_size, epoch
     def train(train_dataloader, valid_dataloader, model, optimizer, mll):
         train_loss = []
         valid_loss = []
-        best_val_loss = np.Inf
+        best_val_loss = np.inf
         es_counter = 0
         for i in range(epochs):
             train_loss_epoch, val_loss_epoch = train_epoch(train_dataloader, valid_dataloader, model, optimizer, mll)
@@ -454,7 +473,7 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
         ls = []
         for k, q in enumerate(qs):
             l = int(q * Z_embed_dim_pct / 100.0)
-            Z_embed = Embedding(q, l, input_length=1, name='Z_embed' + str(k))(Z_inputs[k])
+            Z_embed = Embedding(q, l, name='Z_embed' + str(k))(Z_inputs[k])
             Z_embed = Reshape(target_shape=(l, ))(Z_embed)
             Z_nll_inputs.append(Z_embed)
             ls.append(l)
@@ -473,7 +492,7 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
         y_true_input, y_pred_output, Z_nll_inputs)
     model = Model(inputs=[X_input, y_true_input] + Z_inputs, outputs=nll)
 
-    model.compile(optimizer='adam')
+    model.compile(optimizer='adam', jit_compile=False)  # XLA has no slogdet kernel
 
     patience = epochs if patience is None else patience
     if Z_non_linear and mode == 'intercepts':
@@ -493,7 +512,9 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
     else:
         X_train_z_cols = [X_train[z_col] for z_col in z_cols]
         X_test_z_cols = [X_test[z_col] for z_col in z_cols]
-    history = model.fit([X_train[x_cols], y_train] + X_train_z_cols, None,
+    X_train_z_cols = [_as_input(z) for z in X_train_z_cols]
+    X_test_z_cols = [_as_input(z) for z in X_test_z_cols]
+    history = model.fit([_as_input(X_train[x_cols]), _as_input(y_train, np.float32)] + X_train_z_cols, None,
                         batch_size=batch_size, epochs=epochs, validation_split=0.1,
                         callbacks=callbacks, verbose=verbose, shuffle=shuffle)
 
@@ -507,7 +528,7 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
     else:
         sig2b_spatial_ests = []
     y_pred_tr = model.predict(
-        [X_train[x_cols], y_train] + X_train_z_cols, verbose=verbose).reshape(X_train.shape[0])
+        [_as_input(X_train[x_cols]), _as_input(y_train, np.float32)] + X_train_z_cols, verbose=verbose).reshape(X_train.shape[0])
     b_hat = calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e_est, sig2b_ests, sig2b_spatial_ests,
                 Z_non_linear, model, ls, mode, rho_ests, est_cors, dist_matrix, weibull_ests, sample_n_train)
     dummy_y_test = np.random.normal(size=y_test.shape)
@@ -529,14 +550,14 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
                 Z_test = sparse.hstack(Z_tests)
             if mode == 'spatial_and_categoricals':
                 Z_test = sparse.hstack([Z_test, get_dummies(X_test['z0'], q_spatial)])
-            y_pred = model.predict([X_test[x_cols], dummy_y_test] + X_test_z_cols, verbose=verbose).reshape(
+            y_pred = model.predict([_as_input(X_test[x_cols]), _as_input(dummy_y_test, np.float32)] + X_test_z_cols, verbose=verbose).reshape(
                 X_test.shape[0]) + Z_test @ b_hat
         else:
             # if model input is that large, this 2nd call to predict may cause OOM due to GPU memory issues
             # if that is the case use tf.convert_to_tensor() explicitly with a call to model() without using predict() method
             # y_pred = model([tf.convert_to_tensor(X_test[x_cols]), tf.convert_to_tensor(dummy_y_test), tf.convert_to_tensor(X_test_z_cols[0])], training=False).numpy().reshape(
             #     X_test.shape[0]) + b_hat[X_test['z0']]
-            y_pred = model.predict([X_test[x_cols], dummy_y_test] + X_test_z_cols, verbose=verbose).reshape(
+            y_pred = model.predict([_as_input(X_test[x_cols]), _as_input(dummy_y_test, np.float32)] + X_test_z_cols, verbose=verbose).reshape(
                 X_test.shape[0]) + b_hat[X_test['z0']]
         if mode == 'glmm':
             y_pred = np.exp(y_pred)/(1 + np.exp(y_pred))
@@ -549,16 +570,16 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
         for k in range(1, len(sig2b_ests)):
             Z_list.append(sparse.spdiags(t ** k, 0, N, N) @ Z0)
         Z_test = sparse.hstack(Z_list)
-        y_pred = model.predict([X_test[x_cols], dummy_y_test] + X_test_z_cols, verbose=verbose).reshape(
+        y_pred = model.predict([_as_input(X_test[x_cols]), _as_input(dummy_y_test, np.float32)] + X_test_z_cols, verbose=verbose).reshape(
                 X_test.shape[0]) + Z_test @ b_hat
     elif mode == 'spatial_embedded':
         last_layer = Model(inputs = model.input[2], outputs = model.layers[-2].output)
         gZ_test = last_layer.predict(X_test_z_cols, verbose=verbose)
-        y_pred = model.predict([X_test[x_cols], dummy_y_test] + X_test_z_cols, verbose=verbose).reshape(
+        y_pred = model.predict([_as_input(X_test[x_cols]), _as_input(dummy_y_test, np.float32)] + X_test_z_cols, verbose=verbose).reshape(
                 X_test.shape[0]) + gZ_test @ b_hat
         sig2b_spatial_ests = np.concatenate([sig2b_spatial_ests, [np.nan]])
     elif mode == 'survival':
-        y_pred = model.predict([X_test[x_cols], dummy_y_test] + X_test_z_cols, verbose=verbose).reshape(
+        y_pred = model.predict([_as_input(X_test[x_cols]), _as_input(dummy_y_test, np.float32)] + X_test_z_cols, verbose=verbose).reshape(
                 X_test.shape[0])
         y_pred = y_pred + np.log(b_hat[X_test['z0']])
     return y_pred, (sig2e_est, list(sig2b_ests), list(sig2b_spatial_ests)), list(rho_ests), list(weibull_ests), len(history.history['loss'])
@@ -582,7 +603,7 @@ def reg_nn_embed(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_
         qs_list +=  [q_spatial]
     for q in qs_list:
         Z_input = Input(shape=(1,))
-        embed = Embedding(q, embed_dim, input_length=1)(Z_input)
+        embed = Embedding(q, embed_dim)(Z_input)
         embed = Reshape(target_shape=(embed_dim,))(embed)
         Z_inputs.append(Z_input)
         embeds.append(embed)

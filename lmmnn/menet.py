@@ -1,11 +1,19 @@
 import numpy as np
 from collections import Counter
 from sklearn.model_selection import train_test_split
-from tensorflow.keras import Model
 
-def get_feature_map(model, X):
-    last_layer = Model(inputs = model.input, outputs = model.layers[-2].output)
-    return last_layer.predict(X, verbose=0)
+def get_feature_map(model, X, batch_size=10000):
+    """Output of the last hidden layer. Applies the layers directly rather than
+    building Model(model.input, ...), since a Keras 3 Sequential model has no
+    defined .input until it has been called."""
+    X = np.asarray(X, dtype=np.float32)
+    out = []
+    for start in range(0, X.shape[0], batch_size):
+        x = X[start:start + batch_size]
+        for layer in model.layers[:-1]:
+            x = layer(x, training=False)
+        out.append(np.asarray(x))
+    return np.concatenate(out, axis=0)
 
 
 def nll_i(y_i, f_hat_i, Z_i, b_hat_i, R_hat_i, D_hat):
