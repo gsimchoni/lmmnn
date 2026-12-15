@@ -93,14 +93,15 @@ def _loss_and_grads(fn, variables, y, f, Zs):
     return float(loss), {k: g.numpy() for k, g in zip(keys + ['y_pred'], grads)}
 
 
-def _assert_same(new, ref, rtol, atol=1e-6, grad_rtol=None):
+def _assert_same(new, ref, rtol, atol=1e-6, grad_rtol=None, grad_atol=None):
     (l_new, g_new), (l_ref, g_ref) = new, ref
     assert np.isfinite(l_ref)
     np.testing.assert_allclose(l_new, l_ref, rtol=rtol, atol=atol)
     assert set(g_new) == set(g_ref)
     for k in g_ref:
         r = (grad_rtol or {}).get(k, rtol)
-        np.testing.assert_allclose(g_new[k], g_ref[k], rtol=r, atol=atol, err_msg=k)
+        a = (grad_atol or {}).get(k, atol)
+        np.testing.assert_allclose(g_new[k], g_ref[k], rtol=r, atol=a, err_msg=k)
 
 
 def _intercept_case(layout, n_factors, seed, n=60):
@@ -243,8 +244,10 @@ def test_survival(layout, seed):
     Zt = [_col(z, tf.int64), _col(event)]
     new = NLL('survival', None, sig2bs, weibull_init=weibull)
     ref = _Ref('survival', None, sig2bs, weibull=weibull)
-    # d/dsig2b sums cancelling float32 lgamma terms: both versions are up to 2.6e-4
-    # from a float64 gradient but within 1.4e-5 of each other.
+    # d/dsig2b sums cancelling float32 lgamma terms of order 1-10: both versions are
+    # up to 2.6e-4 (relative) from a float64 gradient but within 1.4e-5 of each other;
+    # when the gradient itself is near 0 the float32 noise is ~1e-6..1e-5 absolute
+    # (observed 3.8e-6 on TF 2.22), hence also an absolute tolerance.
     _assert_same(_loss_and_grads(new.custom_loss_survival, _new_vars(new), _col(y), f, Zt),
                  _loss_and_grads(ref.custom_loss_survival, ref.variables(), _col(y), f, Zt), rtol=1e-5,
-                 grad_rtol={'sig2bs': 5e-5})
+                 grad_rtol={'sig2bs': 5e-5}, grad_atol={'sig2bs': 2e-5})
