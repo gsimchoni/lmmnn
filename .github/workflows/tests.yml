@@ -32,6 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
