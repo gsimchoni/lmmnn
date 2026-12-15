@@ -13,9 +13,32 @@ pip install git+https://github.com/gsimchoni/lmmnn
 pip install "lmmnn[baselines,sim] @ git+https://github.com/gsimchoni/lmmnn"   # + competitor methods and simulate.py
 ```
 
+## Usage
+
 ```python
-from lmmnn import NLL          # the LMMNN loss layer
+from lmmnn import LMMNN
+
+# random intercepts (one or more crossed grouping variables)
+m = LMMNN(mode="intercepts", hidden_units=(100, 50, 25, 12), dropout=0.25, epochs=100)
+m.fit(X_train, y_train, groups=df_train[["school", "teacher"]])
+m.variance_components_          # {'residual': ..., 'school': ..., 'teacher': ...}
+m.random_effects_               # BLUPs, one pandas Series per grouping variable
+y_hat = m.predict(X_test, groups=df_test[["school", "teacher"]])   # unseen levels get b = 0
+
+# longitudinal: random intercept + random slope on time, with their correlation
+LMMNN(mode="slopes", slope_degree=1, estimate_cors=["01"]).fit(X, y, groups=subject, time=t)
+
+# spatial Gaussian-process random effect; predict() kriges to new coordinates
+LMMNN(mode="spatial").fit(X, y, coords=lonlat)
+
+# binary outcome, logistic random intercept; predict() returns P(y = 1)
+LMMNN(mode="glmm").fit(X, y01, groups=cluster)
 ```
+
+`LMMNN` wraps the `NLL` Keras layer (`from lmmnn import NLL`), which can also be used directly in custom
+architectures. The research functions used for the papers (`lmmnn.nn.reg_nn_lmm`, also covering the
+`survival`, `spatial_embedded` and `spatial_and_categoricals` modes and non-linear g(Z), plus the competitor
+methods) are unchanged.
 
 ## Reproducing the papers
 

@@ -62,4 +62,4 @@ jobs:
         run: |
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install dist/*.whl
-          cd /tmp && /tmp/venv/bin/python -c "import lmmnn; print(lmmnn.__file__, lmmnn.__version__); from lmmnn import NLL"
+          cd /tmp && /tmp/venv/bin/python -c "import lmmnn; print(lmmnn.__file__, lmmnn.__version__); from lmmnn import NLL, LMMNN"
