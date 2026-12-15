@@ -164,7 +164,6 @@ def simulation(out_file, params):
         rhos_names =  list(map(lambda x: 'rho' + str(x), range(n_rhos)))
         rhos_est_names =  list(map(lambda x: 'rho_est' + str(x), range(len(estimated_cors))))
     elif mode == 'glmm':
-        assert n_categoricals == 1
         assert n_sig2bs == n_categoricals
         metric = 'auc'
     elif mode == 'spatial':

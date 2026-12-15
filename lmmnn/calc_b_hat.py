@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy import sparse
+import scipy.sparse.linalg  # noqa: F401  (sparse.linalg)
 
 from tensorflow.keras import Model
 
@@ -11,6 +12,39 @@ def get_D_est(qs, sig2bs):
     D_hat = sparse.eye(np.sum(qs))
     D_hat.setdiag(np.repeat(sig2bs, qs))
     return D_hat
+
+def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10):
+    """Conditional modes of crossed logistic random intercepts (what
+    lme4::ranef returns for glmer): maximise
+    sum_i [y_i eta_i - log(1 + exp(eta_i))] - sum_k |b_k|^2 / (2 sig2bs[k]),
+    eta = f + sum_k Z_k b_k, by Newton's method with sparse Hessians and step
+    halving. Returns b stacked as [b_0 (qs[0]), b_1 (qs[1]), ...]."""
+    y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
+    Z = sparse.hstack([get_dummies(np.asarray(z), q) for z, q in zip(Z_idxs, qs)]).tocsr().astype(np.float64)
+    d_inv = np.repeat(1.0 / np.asarray(sig2bs, dtype=np.float64), qs)
+
+    def objective(b):
+        eta = f + Z @ b
+        return np.sum(y * eta - np.logaddexp(0, eta)) - 0.5 * np.sum(d_inv * b ** 2)
+
+    b = np.zeros(Z.shape[1])
+    obj = objective(b)
+    for _ in range(max_iter):
+        p = 1.0 / (1.0 + np.exp(-(f + Z @ b)))
+        grad = Z.T @ (y - p) - d_inv * b
+        H = (Z.T @ sparse.diags(p * (1 - p)) @ Z + sparse.diags(d_inv)).tocsc()
+        step = sparse.linalg.spsolve(H, grad)
+        t = 1.0
+        while t > 1e-8:
+            new_obj = objective(b + t * step)
+            if new_obj >= obj - 1e-12 * abs(obj):
+                break
+            t /= 2
+        b, obj = b + t * step, new_obj
+        if np.max(np.abs(t * step)) < tol:
+            break
+    return b
+
 
 def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs_spatial,
     Z_non_linear, model, ls, mode, rhos, est_cors, dist_matrix, weibull_ests, sample_n_train=10000):
@@ -96,6 +130,10 @@ def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs
             A = gZ_train.T @ gZ_train / sig2e + D_inv
             b_hat = np.linalg.inv(A) @ gZ_train.T / sig2e @ (y_train.values - y_pred_tr)
             b_hat = np.asarray(b_hat).reshape(gZ_train.shape[1])
+    elif mode == 'glmm' and len(qs) > 1:
+        # crossed random intercepts: conditional modes (posterior mean is intractable)
+        Z_idxs = [X_train['z' + str(k)].values for k in range(len(qs))]
+        b_hat = glmm_conditional_modes(Z_idxs, qs, y_train.values, y_pred_tr, sig2bs)
     elif mode == 'glmm':
         nGQ = 5
         x_ks, w_ks = np.polynomial.hermite.hermgauss(nGQ)

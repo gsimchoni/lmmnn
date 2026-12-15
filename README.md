@@ -31,9 +31,16 @@ LMMNN(mode="slopes", slope_degree=1, estimate_cors=["01"]).fit(X, y, groups=subj
 # spatial Gaussian-process random effect; predict() kriges to new coordinates
 LMMNN(mode="spatial").fit(X, y, coords=lonlat)
 
-# binary outcome, logistic random intercept; predict() returns P(y = 1)
+# binary outcome, logistic random intercepts; predict() returns P(y = 1)
 LMMNN(mode="glmm").fit(X, y01, groups=cluster)
+LMMNN(mode="glmm").fit(X, y01, groups=df[["school", "teacher"]])   # crossed: Laplace approximation
 ```
+
+With one grouping variable the GLMM loss uses Gauss-Hermite quadrature as in the paper. With several crossed
+grouping variables it uses the Laplace approximation (the quantity `lme4::glmer(nAGQ = 1)` maximises; tested
+against glmer) and the random effects are conditional modes. As with the LMM, the loss is evaluated per minibatch:
+variance components of grouping variables that are spread thinly across minibatches tend to be underestimated,
+while predictions still benefit; larger `batch_size` reduces this.
 
 `LMMNN` wraps the `NLL` Keras layer (`from lmmnn import NLL`), which can also be used directly in custom
 architectures. The research functions used for the papers (`lmmnn.nn.reg_nn_lmm`, also covering the

@@ -46,7 +46,11 @@ class LMMNN(BaseEstimator):
           coefficients on ``time, time**2, ..., time**slope_degree``.
         * ``'spatial'``: Gaussian-process random effect over 2-D ``coords`` with
           kernel ``sigma2_b0 * exp(-d**2 / (2 * sigma2_b1))``.
-        * ``'glmm'``: binary response, logistic link, one random intercept.
+        * ``'glmm'``: binary response, logistic link, one or more (crossed) random
+          intercepts. With one, the loss uses Gauss-Hermite quadrature and the
+          random effects are posterior means; with several, the loss is the
+          Laplace approximation (as in ``lme4::glmer``) and the random effects
+          are conditional modes.
     hidden_units : sequence of int
         Sizes of the hidden layers of ``f``.
     dropout : float or sequence of float or None
@@ -116,7 +120,7 @@ class LMMNN(BaseEstimator):
         if G.shape[0] != n:
             raise ValueError("`groups` has %d rows, X has %d" % (G.shape[0], n))
         if fit:
-            if self.mode in ('slopes', 'glmm') and G.shape[1] != 1:
+            if self.mode == 'slopes' and G.shape[1] != 1:
                 raise ValueError("mode=%r supports a single grouping variable" % self.mode)
             self.group_names_ = [str(c) for c in G.columns]
             self.categories_ = [pd.Index(pd.unique(G.iloc[:, k])).sort_values() for k in range(G.shape[1])]
