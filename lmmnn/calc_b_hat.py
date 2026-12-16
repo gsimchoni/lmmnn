@@ -13,21 +13,20 @@ def get_D_est(qs, sig2bs):
     D_hat.setdiag(np.repeat(sig2bs, qs))
     return D_hat
 
-def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10):
-    """Conditional modes of crossed logistic random intercepts (what
-    lme4::ranef returns for glmer): maximise
-    sum_i [y_i eta_i - log(1 + exp(eta_i))] - sum_k |b_k|^2 / (2 sig2bs[k]),
-    eta = f + sum_k Z_k b_k, by Newton's method with sparse Hessians and step
-    halving. Returns b stacked as [b_0 (qs[0]), b_1 (qs[1]), ...]."""
-    y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
-    Z = sparse.hstack([get_dummies(np.asarray(z), q) for z, q in zip(Z_idxs, qs)]).tocsr().astype(np.float64)
-    d_inv = np.repeat(1.0 / np.asarray(sig2bs, dtype=np.float64), qs)
+def _crossed_design(Z_idxs, qs):
+    return sparse.hstack([get_dummies(np.asarray(z), q) for z, q in zip(Z_idxs, qs)]).tocsr().astype(np.float64)
+
+
+def _glmm_modes(Z, y, f, d, b0=None, max_iter=100, tol=1e-10):
+    """Newton's method (sparse Hessian, step halving) for the conditional modes;
+    d holds each column's prior variance."""
+    d_inv = 1.0 / d
 
     def objective(b):
         eta = f + Z @ b
         return np.sum(y * eta - np.logaddexp(0, eta)) - 0.5 * np.sum(d_inv * b ** 2)
 
-    b = np.zeros(Z.shape[1])
+    b = np.zeros(Z.shape[1]) if b0 is None else b0.copy()
     obj = objective(b)
     for _ in range(max_iter):
         p = 1.0 / (1.0 + np.exp(-(f + Z @ b)))
@@ -44,6 +43,63 @@ def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10):
         if np.max(np.abs(t * step)) < tol:
             break
     return b
+
+
+def glmm_conditional_modes(Z_idxs, qs, y, f, sig2bs, max_iter=100, tol=1e-10):
+    """Conditional modes of crossed logistic random intercepts (what
+    lme4::ranef returns for glmer): maximise
+    sum_i [y_i eta_i - log(1 + exp(eta_i))] - sum_k |b_k|^2 / (2 sig2bs[k]),
+    eta = f + sum_k Z_k b_k, by Newton's method with sparse Hessians and step
+    halving. Returns b stacked as [b_0 (qs[0]), b_1 (qs[1]), ...]."""
+    y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
+    d = np.repeat(np.asarray(sig2bs, dtype=np.float64), qs)
+    return _glmm_modes(_crossed_design(Z_idxs, qs), y, f, d, max_iter=max_iter, tol=tol)
+
+
+def _glmm_laplace_nll_full(Z, y, f, d, b0=None):
+    """Full-data Laplace NLL of the logistic GLMM with f as offset, and the modes:
+    -l(b) + b' D^-1 b / 2 + log|I + D^1/2 Z' W Z D^1/2| / 2 (lme4's deviance / 2)."""
+    b = _glmm_modes(Z, y, f, d, b0)
+    eta = f + Z @ b
+    p = 1.0 / (1.0 + np.exp(-eta))
+    sD = sparse.diags(np.sqrt(d))
+    M = (sparse.identity(Z.shape[1]) + sD @ Z.T @ sparse.diags(p * (1 - p)) @ Z @ sD).tocsc()
+    logdet = np.sum(np.log(np.abs(sparse.linalg.splu(M).U.diagonal())))  # M is SPD
+    nll = -np.sum(y * eta - np.logaddexp(0, eta)) + 0.5 * np.sum(b ** 2 / d) + 0.5 * logdet
+    return nll, b
+
+
+def glmm_laplace_nll_full(Z_idxs, qs, y, f, sig2bs):
+    """Full-data Laplace NLL (lme4::glmer(nAGQ = 1)'s deviance / 2) at given
+    variance components, with f as an offset."""
+    y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
+    d = np.repeat(np.asarray(sig2bs, dtype=np.float64), qs)
+    return _glmm_laplace_nll_full(_crossed_design(Z_idxs, qs), y, f, d)[0]
+
+
+def glmm_refit_variances(Z_idxs, qs, y, f, sig2bs_init, min_sig2=1e-6, max_sig2=1e3):
+    """Re-estimate crossed logistic random-intercept variances after training:
+    holding the network output f fixed as an offset, maximise the full-data
+    Laplace likelihood over the variances (what lme4::glmer(nAGQ = 1) does with
+    f as an offset). The minibatch loss alone biases these downward when levels
+    are spread thinly across batches. Optimises log-variances with bounded
+    Nelder-Mead from sig2bs_init. Returns (sig2bs, nll)."""
+    from scipy.optimize import minimize
+    y, f = np.asarray(y, dtype=np.float64), np.asarray(f, dtype=np.float64)
+    Z = _crossed_design(Z_idxs, qs)
+    qs = np.asarray(qs)
+    state = {'b': None}
+
+    def nll(log_s2):
+        d = np.repeat(np.exp(log_s2), qs)
+        value, state['b'] = _glmm_laplace_nll_full(Z, y, f, d, state['b'])
+        return value
+
+    x0 = np.log(np.clip(np.asarray(sig2bs_init, dtype=np.float64), min_sig2 * 10, max_sig2 / 10))
+    bounds = [(np.log(min_sig2), np.log(max_sig2))] * len(x0)
+    res = minimize(nll, x0, method='Nelder-Mead', bounds=bounds,
+                   options={'xatol': 1e-6, 'fatol': 1e-10, 'maxiter': 400 * len(x0), 'maxfev': 800 * len(x0)})
+    return np.exp(res.x), float(res.fun)
 
 
 def calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e, sig2bs, sig2bs_spatial,

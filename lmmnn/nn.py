@@ -529,6 +529,11 @@ def reg_nn_lmm(X_train, X_test, y_train, y_test, qs, q_spatial, x_cols, batch_si
         sig2b_spatial_ests = []
     y_pred_tr = model.predict(
         [_as_input(X_train[x_cols]), _as_input(y_train, np.float32)] + X_train_z_cols, verbose=verbose).reshape(X_train.shape[0])
+    if mode == 'glmm' and len(qs) > 1 and not Z_non_linear:
+        # crossed random intercepts: the minibatch loss biases the variances downward,
+        # so re-estimate them on the full training data with f fixed (Laplace)
+        sig2b_ests, _ = glmm_refit_variances([X_train['z' + str(k)].values for k in range(len(qs))], qs,
+                                             y_train.values, y_pred_tr, sig2b_ests)
     b_hat = calc_b_hat(X_train, y_train, y_pred_tr, qs, q_spatial, sig2e_est, sig2b_ests, sig2b_spatial_ests,
                 Z_non_linear, model, ls, mode, rho_ests, est_cors, dist_matrix, weibull_ests, sample_n_train)
     dummy_y_test = np.random.normal(size=y_test.shape)

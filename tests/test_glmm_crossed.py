@@ -13,7 +13,7 @@ import pytest
 import tensorflow as tf
 from sklearn.metrics import roc_auc_score
 
-from lmmnn.calc_b_hat import glmm_conditional_modes
+from lmmnn.calc_b_hat import glmm_conditional_modes, glmm_laplace_nll_full, glmm_refit_variances
 from lmmnn.layers import NLL, glmm_laplace_nll
 from lmmnn.nn import reg_nn_lmm
 from lmmnn.utils import generate_data
@@ -82,6 +82,26 @@ def test_conditional_modes_match_glmer(case):
         start += q
 
 
+@pytest.mark.parametrize('case', CASES, ids=IDS)
+def test_full_data_laplace_nll_matches_glmer(case):
+    Zs = [np.array(z) for z in case['z']]
+    nll = glmm_laplace_nll_full(Zs, [z.max() + 1 for z in Zs], case['y'], case['f'], case['sig2bs'])
+    np.testing.assert_allclose(nll, case['nll_glmer_laplace'], rtol=1e-7)
+
+
+@pytest.mark.parametrize('case', CASES, ids=IDS)
+def test_refit_variances_matches_glmer_mle(case):
+    """Post-training refit = glmer's ML variance components with f as offset."""
+    Zs = [np.array(z) for z in case['z']]
+    s2, nll = glmm_refit_variances(Zs, [z.max() + 1 for z in Zs], case['y'], case['f'], np.ones(len(Zs)))
+    np.testing.assert_allclose(nll, case['glmer_mle_nll'], rtol=1e-7, atol=1e-5)
+    for ours, ref in zip(s2, np.atleast_1d(case['glmer_mle_sig2bs'])):  # R writes length-1 as scalar
+        if ref < 1e-4:  # glmer at the boundary (variance 0); we stop at the lower bound
+            assert ours < 1e-3
+        else:
+            np.testing.assert_allclose(ours, ref, rtol=2e-3)
+
+
 def _params(qs, sig2bs, N=4000):
     return dict(n_fixed_effects=5, fixed_intercept=0, X_non_linear=True, Z_non_linear=False, n_per_cat=10,
                 Z_embed_dim_pct=10, test_size=0.2, estimated_cors=[]), qs, sig2bs, N
@@ -100,7 +120,8 @@ def test_issue_14_reg_nn_lmm_glmm_two_categoricals():
         'glmm', len(qs), 0, [], None, None)
     assert y_pred.shape == y_test.shape
     assert np.all((y_pred > 0) & (y_pred < 1))
-    assert len(sigmas[1]) == 2 and all(s > 0 for s in sigmas[1])
+    assert len(sigmas[1]) == 2
+    assert 0.3 < sigmas[1][0] < 3.0 and 0.6 < sigmas[1][1] < 5.0  # true 1.0, 2.0; refit after training
     assert roc_auc_score(y_test, y_pred) > 0.7
 
 
@@ -118,7 +139,10 @@ def test_estimator_glmm_crossed_recovers_and_helps():
     groups = pd.DataFrame({'a': g[:, 0], 'b': g[:, 1]})
     m = LMMNN('glmm', **kw).fit(X[tr], y[tr], groups=groups[tr])
     assert set(m.random_effects_) == {'a', 'b'}
-    assert 0.4 < m.sigma2_b_['a'] < 2.5 and 0.8 < m.sigma2_b_['b'] < 4.5
+    # sample variances of the true effects: 0.76 and 2.15; glmer with the true f as
+    # offset gives 0.83 and 2.09; the minibatch estimates alone are biased low
+    assert 0.6 < m.sigma2_b_['a'] < 1.1 and 1.6 < m.sigma2_b_['b'] < 2.7
+    assert m.sigma2_b_['a'] > m.sigma2_b_minibatch_['a'] and m.sigma2_b_['b'] > m.sigma2_b_minibatch_['b']
     assert np.corrcoef(m.random_effects_['a'].to_numpy(), b1)[0, 1] > 0.8
     assert np.corrcoef(m.random_effects_['b'].to_numpy(), b2)[0, 1] > 0.8
     auc_both = roc_auc_score(y[~tr], m.predict(X[~tr], groups=groups[~tr]))
