@@ -36,7 +36,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # torch 2.16 breaks the gpytorch import (dkl/svdkl baselines); lift once gpytorch supports it
+          pip install "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
           pip install "${{ matrix.tf }}" "${{ matrix.numpy }}" scipy pandas scikit-learn pyyaml pytest lifelines gpytorch
           python -c "import tensorflow as tf, numpy, keras; print('TF', tf.__version__, 'Keras', keras.__version__, 'NumPy', numpy.__version__)"
       - name: Unit tests
