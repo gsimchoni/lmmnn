@@ -1,0 +1,16 @@
+tensorflow>=2.15
+numpy
+scipy
+pandas
+scikit-learn
+
+[baselines]
+torch
+gpytorch
+lifelines
+
+[sim]
+pyyaml
+
+[test]
+pytest
