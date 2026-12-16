@@ -87,3 +87,18 @@ def test_survival_loss_is_finite_and_differentiable():
     grads = tape.gradient(loss, layer.trainable_weights)
     assert np.isfinite(float(tf.reshape(loss, [])))
     assert all(g is not None and np.all(np.isfinite(g.numpy())) for g in grads)
+
+
+def test_variance_weights_use_constraint_objects():
+    # Keras 3 before 3.13 (the newest available on Python 3.10) rejects
+    # plain callables as weight constraints.
+    from tensorflow import keras
+    layer = NLL('intercepts', 1.0, [1.0])
+    for w in [layer.sig2bs, layer.sig2e]:
+        assert isinstance(w.constraint, keras.constraints.Constraint)
+    clipped = layer.sig2e.constraint(tf.constant([-1.0, 2.0]))
+    np.testing.assert_allclose(clipped.numpy(), [1e-18, 2.0])
+    layer = NLL('slopes', 1.0, [1.0, 1.0], rhos=[0.0], est_cors=['01'])
+    assert isinstance(layer.rhos.constraint, keras.constraints.Constraint)
+    clipped = layer.rhos.constraint(tf.constant([-2.0, 0.5, 2.0]))
+    np.testing.assert_allclose(clipped.numpy(), [-1.0, 0.5, 1.0])
