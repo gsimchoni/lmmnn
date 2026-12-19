@@ -4,8 +4,27 @@ from tensorflow import keras
 from tensorflow.keras.layers import Layer
 
 
+class _Clip(keras.constraints.Constraint):
+    """Clip a weight to ``[min_value, max_value]``.
+
+    Keras 3 releases before 3.13 accept only ``Constraint`` instances (not
+    plain callables) as weight constraints; 3.12 is the newest Keras that
+    supports Python 3.10.
+    """
+
+    def __init__(self, min_value, max_value=np.inf):
+        self.min_value = min_value
+        self.max_value = max_value
+
+    def __call__(self, w):
+        return tf.clip_by_value(w, self.min_value, self.max_value)
+
+    def get_config(self):
+        return {"min_value": self.min_value, "max_value": self.max_value}
+
+
 def _clip_min(min_value):
-    return lambda x: tf.clip_by_value(x, min_value, np.inf)
+    return _Clip(min_value)
 
 
 class NLL(Layer):
@@ -31,7 +50,7 @@ class NLL(Layer):
                 self.max_loc = dist_matrix.shape[1] - 1
                 self.spatial_delta = int(0.0 * dist_matrix.shape[1])
         if self.mode == 'slopes' and len(self.est_cors) > 0:
-            self.rhos = self._weight('rhos', rhos, lambda x: tf.clip_by_value(x, -1.0, 1.0))
+            self.rhos = self._weight('rhos', rhos, _Clip(-1.0, 1.0))
         if self.mode == 'glmm':
             self.nGQ = 5
             self.x_ks, self.w_ks = np.polynomial.hermite.hermgauss(self.nGQ)
