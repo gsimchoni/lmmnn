@@ -25,7 +25,6 @@ jobs:
           - { python: "3.12", tf: "tensorflow", numpy: "numpy", label: "TF latest" }
     env:
       TF_CPP_MIN_LOG_LEVEL: "2"
-      PYTHONPATH: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -38,9 +37,29 @@ jobs:
           python -m pip install --upgrade pip
           # torch 2.16 breaks the gpytorch import (dkl/svdkl baselines); lift once gpytorch supports it
           pip install "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
-          pip install "${{ matrix.tf }}" "${{ matrix.numpy }}" scipy pandas scikit-learn pyyaml pytest lifelines gpytorch
+          pip install "${{ matrix.tf }}" "${{ matrix.numpy }}" -e ".[test,sim,baselines]"
           python -c "import tensorflow as tf, numpy, keras; print('TF', tf.__version__, 'Keras', keras.__version__, 'NumPy', numpy.__version__)"
       - name: Unit tests
         run: pytest -q
       - name: Smoke-test every simulation config and method
         run: python tools/smoke_configs.py
+
+  package:
+    name: build and install wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          ls -l dist
+          python -m zipfile -l dist/*.whl
+      - name: Install wheel in a clean venv and import it outside the repo
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+          cd /tmp && /tmp/venv/bin/python -c "import lmmnn; print(lmmnn.__file__, lmmnn.__version__); from lmmnn import NLL"

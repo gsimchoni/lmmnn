@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lmmnn"
+version = "0.1.0"
+description = "Integrating random effects in deep neural networks (LMMNN, Simchoni & Rosset, JMLR 2023)"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Giora Simchoni" }, { name = "Saharon Rosset" }]
+dependencies = [
+    "tensorflow>=2.15",
+    "numpy",
+    "scipy",
+    "pandas",
+    "scikit-learn",
+]
+
+[project.optional-dependencies]
+# competitor methods and simulation scripts used in the paper
+baselines = ["torch", "gpytorch", "lifelines"]
+sim = ["pyyaml"]
+test = ["pytest"]
+
+[project.urls]
+Paper = "https://jmlr.org/papers/v24/22-0501.html"
+Source = "https://github.com/gsimchoni/lmmnn"
+
+[tool.setuptools]
+packages = ["lmmnn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

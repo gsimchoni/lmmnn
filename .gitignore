@@ -8,3 +8,6 @@ ukb_sim.log
 .Rproj.user
 __pycache__/
 .pytest_cache/
+build/
+dist/
+*.egg-info/

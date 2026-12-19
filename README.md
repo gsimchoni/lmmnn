@@ -6,6 +6,19 @@ This is the working directory for our [JMLR 2023](https://jmlr.org/papers/v24/22
 
 For full implementation details see the papers and supplemental material.
 
+## Installation
+
+```
+pip install git+https://github.com/gsimchoni/lmmnn
+pip install "lmmnn[baselines,sim] @ git+https://github.com/gsimchoni/lmmnn"   # + competitor methods and simulate.py
+```
+
+```python
+from lmmnn import NLL          # the LMMNN loss layer
+```
+
+## Reproducing the papers
+
 For running the simulations use the `simulate.py` file, like so:
 
 ```
@@ -21,8 +34,8 @@ For using LMMNN with your own data use the `NLL` loss layer as shown in notebook
 ## Requirements and tests
 
 Tested with TensorFlow 2.15 (Keras 2) through current TensorFlow releases (Keras 3), NumPy 1.x and 2.x, pandas 1.x and 2.x.
-Core dependencies: `tensorflow`, `numpy`, `scipy`, `pandas`, `scikit-learn`; `pyyaml` for `simulate.py`;
-`torch`, `gpytorch` and `lifelines` only for the DKL/SVDKL baselines and the survival C-index.
+Core dependencies: `tensorflow`, `numpy`, `scipy`, `pandas`, `scikit-learn`; extras `[sim]` (`pyyaml`) for `simulate.py`,
+`[baselines]` (`torch`, `gpytorch`, `lifelines`) for the DKL/SVDKL baselines and the survival C-index, `[test]` (`pytest`).
 
 ```
 pytest                              # unit tests, incl. equivalence with the original NLL layer
