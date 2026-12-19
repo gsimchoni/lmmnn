@@ -6,3 +6,5 @@ ukb_sim.log
 .ipynb_checkpoints
 /res*.csv
 .Rproj.user
+__pycache__/
+.pytest_cache/

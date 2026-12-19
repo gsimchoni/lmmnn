@@ -1,39 +1,49 @@
-from os import name
-from tensorflow.keras.layers import Layer
-import tensorflow as tf
 import numpy as np
-import tensorflow.keras.backend as K
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras.layers import Layer
+
+
+def _clip_min(min_value):
+    return lambda x: tf.clip_by_value(x, min_value, np.inf)
 
 
 class NLL(Layer):
-    """Negative Log Likelihood Loss Layer"""
+    """Negative Log Likelihood Loss Layer.
 
-    def __init__(self, mode, sig2e, sig2bs, rhos = [], weibull_init = [], est_cors = [], Z_non_linear=False, dist_matrix=None):
-        super(NLL, self).__init__(dynamic=False)
-        self.sig2bs = tf.Variable(
-            sig2bs, name='sig2bs', constraint=lambda x: tf.clip_by_value(x, 1e-18, np.infty))
-        self.Z_non_linear = Z_non_linear
+    Takes ``(y_true, y_pred, Z_idxs)``, adds the mixed-model negative log
+    likelihood of the minibatch as a loss and returns ``y_pred`` unchanged.
+    Variance components (and correlations / Weibull parameters) are trainable
+    weights of this layer.
+    """
+
+    def __init__(self, mode, sig2e, sig2bs, rhos=[], weibull_init=[], est_cors=[],
+                 Z_non_linear=False, dist_matrix=None, **kwargs):
+        super().__init__(**kwargs)
         self.mode = mode
+        self.Z_non_linear = Z_non_linear
+        self.est_cors = list(est_cors)
+        self.sig2bs = self._weight('sig2bs', sig2bs, _clip_min(1e-18))
         if self.mode in ['intercepts', 'slopes', 'spatial', 'spatial_embedded', 'spatial_and_categoricals']:
-            self.sig2e = tf.Variable(
-                sig2e, name='sig2e', constraint=lambda x: tf.clip_by_value(x, 1e-18, np.infty))
+            self.sig2e = self._weight('sig2e', sig2e, _clip_min(1e-18))
             if self.mode in ['spatial', 'spatial_and_categoricals']:
-                self.dist_matrix = dist_matrix
+                self.dist_matrix = tf.constant(dist_matrix, dtype=tf.float32)
                 self.max_loc = dist_matrix.shape[1] - 1
                 self.spatial_delta = int(0.0 * dist_matrix.shape[1])
-        if self.mode == 'slopes':
-            if len(est_cors) > 0:
-                self.rhos = tf.Variable(
-                    rhos, name='rhos', constraint=lambda x: tf.clip_by_value(x, -1.0, 1.0))
-            self.est_cors = est_cors
+        if self.mode == 'slopes' and len(self.est_cors) > 0:
+            self.rhos = self._weight('rhos', rhos, lambda x: tf.clip_by_value(x, -1.0, 1.0))
         if self.mode == 'glmm':
             self.nGQ = 5
             self.x_ks, self.w_ks = np.polynomial.hermite.hermgauss(self.nGQ)
         if self.mode == 'survival':
-            self.weibull_lambda = tf.Variable(
-                weibull_init[0], name='weibull_lambda', constraint=lambda x: tf.clip_by_value(x, 1e-5, np.infty))
-            self.weibull_nu = tf.Variable(
-                weibull_init[1], name='weibull_nu', constraint=lambda x: tf.clip_by_value(x, 1e-5, np.infty))
+            self.weibull_lambda = self._weight('weibull_lambda', weibull_init[0], _clip_min(1e-5))
+            self.weibull_nu = self._weight('weibull_nu', weibull_init[1], _clip_min(1e-5))
+
+    def _weight(self, name, value, constraint):
+        value = np.asarray(value, dtype=np.float32)
+        return self.add_weight(name=name, shape=value.shape,
+                               initializer=keras.initializers.Constant(value),
+                               constraint=constraint, trainable=True)
 
     def get_vars(self):
         if self.mode in ['intercepts', 'spatial', 'spatial_embedded', 'spatial_and_categoricals']:
@@ -44,151 +54,110 @@ class NLL(Layer):
             return None, self.sig2bs.numpy(), [], [self.weibull_lambda.numpy(), self.weibull_nu.numpy()]
         if hasattr(self, 'rhos'):
             return self.sig2e.numpy(), self.sig2bs.numpy(), self.rhos.numpy(), []
-        else:
-            return self.sig2e.numpy(), self.sig2bs.numpy(), [], []
-
-    def get_table(self, Z_idx):
-        Z_unique, _ = tf.unique(Z_idx)
-        Z_mapto = tf.range(tf.shape(Z_unique)[0], dtype=tf.int64)
-        table = tf.lookup.StaticVocabularyTable(
-                tf.lookup.KeyValueTensorInitializer(
-                    Z_unique,
-                    Z_mapto,
-                    key_dtype=tf.int64,
-                    value_dtype=tf.int64,
-                ),
-                num_oov_buckets=1,
-            )
-        return table
-    
-    def get_indices(self, N, Z_idx, min_Z):
-        return tf.stack([tf.range(N, dtype=tf.int64), Z_idx - min_Z], axis=1)
-
-    def get_indices_v1(self, N, Z_idx):
-        return tf.stack([tf.range(N, dtype=tf.int64), Z_idx], axis=1)
+        return self.sig2e.numpy(), self.sig2bs.numpy(), [], []
 
     def getZ(self, N, Z_idx, min_Z, max_Z):
+        """Dense one-hot Z for the minibatch, columns min_Z..max_Z."""
         if self.Z_non_linear:
             return Z_idx
-        Z_idx = K.squeeze(Z_idx, axis=1)
-        indices = self.get_indices(N, Z_idx, min_Z)
-        return tf.sparse.to_dense(tf.sparse.SparseTensor(indices, tf.ones(N), (N, max_Z - min_Z + 1)))
-    
-    def getZ_v1(self, N, Z_idx):
-        if self.Z_non_linear:
-            return Z_idx
-        Z_idx = K.squeeze(Z_idx, axis=1)
-        indices = self.get_indices_v1(N, Z_idx)
-        return tf.sparse.to_dense(tf.sparse.SparseTensor(indices, tf.ones(N), (N, tf.reduce_max(Z_idx) + 1)))
+        Z_idx = tf.reshape(tf.cast(Z_idx, tf.int64), [-1])
+        return tf.one_hot(Z_idx - min_Z, tf.cast(max_Z - min_Z + 1, tf.int32), dtype=tf.float32)
 
     def getD(self, min_Z, max_Z):
-        a = tf.range(min_Z, max_Z + 1)
-        d = tf.shape(a)[0]
-        ix_ = tf.reshape(tf.stack([tf.repeat(a, d), tf.tile(a, [d])], 1), [d, d, 2])
-        M = tf.gather_nd(self.dist_matrix, ix_)
-        M = tf.cast(M, tf.float32)
-        D = self.sig2bs[0] * tf.math.exp(-M / (2 * self.sig2bs[1]))
-        return D
-    
+        idx = tf.range(min_Z, max_Z + 1)
+        M = tf.gather(tf.gather(self.dist_matrix, idx, axis=0), idx, axis=1)
+        return self.sig2bs[0] * tf.math.exp(-M / (2 * self.sig2bs[1]))
+
     def custom_loss_lm(self, y_true, y_pred, Z_idxs):
-        N = K.shape(y_true)[0]
+        N = tf.shape(y_true)[0]
         V = self.sig2e * tf.eye(N)
         if self.mode in ['intercepts', 'spatial_embedded', 'spatial_and_categoricals']:
-            categoricals_loc = 0
-            if self.mode == 'spatial_and_categoricals':
-                categoricals_loc = 1
+            categoricals_loc = 1 if self.mode == 'spatial_and_categoricals' else 0
             for k, Z_idx in enumerate(Z_idxs[categoricals_loc:]):
                 min_Z = tf.reduce_min(Z_idx)
                 max_Z = tf.reduce_max(Z_idx)
                 Z = self.getZ(N, Z_idx, min_Z, max_Z)
-                # Z = self.getZ_v1(N, Z_idx)
                 sig2bs_loc = k
-                if self.mode == 'spatial_and_categoricals': # first 2 sig2bs go to kernel
+                if self.mode == 'spatial_and_categoricals':  # first 2 sig2bs go to kernel
                     sig2bs_loc += 2
-                V += self.sig2bs[sig2bs_loc] * K.dot(Z, K.transpose(Z))
+                V += self.sig2bs[sig2bs_loc] * tf.matmul(Z, Z, transpose_b=True)
         if self.mode == 'slopes':
             min_Z = tf.reduce_min(Z_idxs[0])
             max_Z = tf.reduce_max(Z_idxs[0])
             Z0 = self.getZ(N, Z_idxs[0], min_Z, max_Z)
-            Z_list = [Z0]
-            for k in range(1, len(self.sig2bs)):
-                T = tf.linalg.tensor_diag(K.squeeze(Z_idxs[1], axis=1) ** k)
-                Z = K.dot(T, Z0)
-                Z_list.append(Z)
-            for k in range(len(self.sig2bs)):
-                for j in range(len(self.sig2bs)):
+            t = tf.reshape(tf.cast(Z_idxs[1], tf.float32), [-1, 1])
+            n_sig2bs = self.sig2bs.shape[0]
+            Z_list = [Z0] + [(t ** k) * Z0 for k in range(1, n_sig2bs)]
+            for k in range(n_sig2bs):
+                for j in range(n_sig2bs):
                     if k == j:
-                        sig = self.sig2bs[k] 
+                        sig = self.sig2bs[k]
                     else:
                         rho_symbol = ''.join(map(str, sorted([k, j])))
-                        if rho_symbol in self.est_cors:
-                            rho = self.rhos[self.est_cors.index(rho_symbol)]
-                            sig = rho * tf.math.sqrt(self.sig2bs[k]) * tf.math.sqrt(self.sig2bs[j])
-                        else:
+                        if rho_symbol not in self.est_cors:
                             continue
-                    V += sig * K.dot(Z_list[j], K.transpose(Z_list[k]))
+                        rho = self.rhos[self.est_cors.index(rho_symbol)]
+                        sig = rho * tf.math.sqrt(self.sig2bs[k]) * tf.math.sqrt(self.sig2bs[j])
+                    V += sig * tf.matmul(Z_list[j], Z_list[k], transpose_b=True)
         if self.mode in ['spatial', 'spatial_and_categoricals']:
-            # for expanded kernel experiments
-            # min_Z = tf.maximum(tf.reduce_min(Z_idxs[0]) - self.spatial_delta, 0)
-            # max_Z = tf.minimum(tf.reduce_max(Z_idxs[0]) + self.spatial_delta, self.max_loc)
             min_Z = tf.reduce_min(Z_idxs[0])
             max_Z = tf.reduce_max(Z_idxs[0])
             D = self.getD(min_Z, max_Z)
             Z = self.getZ(N, Z_idxs[0], min_Z, max_Z)
-            V += K.dot(Z, K.dot(D, K.transpose(Z)))
+            V += tf.matmul(Z, tf.matmul(D, Z, transpose_b=True))
+        resid = y_true - y_pred
         if self.Z_non_linear:
-            V_inv = tf.linalg.inv(V)
-            V_inv_y = K.dot(V_inv, y_true - y_pred)
+            V_inv_y = tf.matmul(tf.linalg.inv(V), resid)
         else:
-            V_inv_y = tf.linalg.solve(V, y_true - y_pred)
-        loss2 = K.dot(K.transpose(y_true - y_pred), V_inv_y)
-        # loss1 = tf.math.log(tf.linalg.det(V))
+            V_inv_y = tf.linalg.solve(V, resid)
+        loss2 = tf.matmul(resid, V_inv_y, transpose_a=True)
         _, loss1 = tf.linalg.slogdet(V)
-        total_loss = 0.5 * K.cast(N, tf.float32) * \
-            np.log(2 * np.pi) + 0.5 * loss1 + 0.5 * loss2
-        return total_loss
+        return 0.5 * tf.cast(N, tf.float32) * np.log(2 * np.pi) + 0.5 * loss1 + 0.5 * loss2
 
     def custom_loss_glm(self, y_true, y_pred, Z_idxs):
-        Z_idx = K.squeeze(Z_idxs[0], axis=1)
-        a, _ = tf.unique(Z_idx)
-        i_sum = tf.zeros(shape=(1,1))
-        for i in a:
-            y_i = y_true[Z_idx == i]
-            f_i = y_pred[Z_idx == i]
-            yf = K.dot(K.transpose(y_i), f_i)
-            k_sum = tf.zeros(shape=(1,1))
-            for k in range(self.nGQ):
-                sqrt2_sigb_xk = np.sqrt(2) * tf.sqrt(self.sig2bs[0]) * self.x_ks[k]
-                y_sum_x = K.sum(y_i) * sqrt2_sigb_xk
-                log_gamma_sum = K.sum(K.log(1 + K.exp(f_i + sqrt2_sigb_xk)))
-                k_sum = k_sum + K.exp(yf + y_sum_x - log_gamma_sum) * self.w_ks[k] / np.sqrt(np.pi)
-            i_sum = i_sum + K.log(k_sum)
-        return -i_sum
-    
+        """Logistic random-intercept NLL via Gauss-Hermite quadrature, per cluster
+        in the minibatch, computed in log space with segment sums."""
+        Z_idx = tf.reshape(tf.cast(Z_idxs[0], tf.int64), [-1])
+        seg = Z_idx - tf.reduce_min(Z_idx)
+        n_seg = tf.cast(tf.reduce_max(seg) + 1, tf.int32)
+        y = tf.reshape(y_true, [-1])
+        f = tf.reshape(y_pred, [-1])
+        yf = tf.math.unsorted_segment_sum(y * f, seg, n_seg)            # (q,)
+        ysum = tf.math.unsorted_segment_sum(y, seg, n_seg)              # (q,)
+        s = np.sqrt(2.0) * tf.sqrt(self.sig2bs[0]) * tf.constant(self.x_ks, tf.float32)  # (nGQ,)
+        log_gamma = tf.math.unsorted_segment_sum(tf.math.softplus(f[:, None] + s[None, :]), seg, n_seg)  # (q, nGQ)
+        log_w = tf.constant(np.log(self.w_ks / np.sqrt(np.pi)), tf.float32)
+        terms = yf[:, None] + ysum[:, None] * s[None, :] - log_gamma + log_w[None, :]
+        # clusters absent from the batch contribute log(sum(w)/sqrt(pi)) = 0
+        return -tf.reduce_sum(tf.reduce_logsumexp(terms, axis=1))
+
     def custom_loss_survival(self, y_true, y_pred, Z_idxs):
-        N = K.shape(y_true)[0]
+        N = tf.shape(y_true)[0]
         min_Z = tf.reduce_min(Z_idxs[0])
         max_Z = tf.reduce_max(Z_idxs[0])
         Z = self.getZ(N, Z_idxs[0], min_Z, max_Z)
-        event = Z_idxs[1]
-        Z_idx = K.squeeze(Z_idxs[0], axis=1)
-        event_sums = tf.math.segment_sum(event, Z_idx - min_Z)
+        event = tf.cast(Z_idxs[1], tf.float32)
+        Z_idx = tf.reshape(tf.cast(Z_idxs[0], tf.int64), [-1])
+        event_sums = tf.math.unsorted_segment_sum(event, Z_idx - min_Z, tf.cast(max_Z - min_Z + 1, tf.int32))
         Hs = self.weibull_lambda * tf.math.pow(y_true, self.weibull_nu)
         hs = self.weibull_lambda * self.weibull_nu * tf.math.pow(y_true, self.weibull_nu - 1)
-        sum_exps = K.dot(K.transpose(Z), tf.multiply(Hs, tf.math.exp(y_pred)))
-        l1 = tf.reduce_sum(event_sums * tf.math.log(self.sig2bs[0]) - tf.math.lgamma(1 / self.sig2bs[0]) + tf.math.lgamma(1 / self.sig2bs[0] + event_sums))
-        l2 = tf.reduce_sum(tf.multiply(-(1 / self.sig2bs[0] + event_sums), tf.math.log(sum_exps * self.sig2bs[0] + 1)))
-        l3 = tf.reduce_sum(K.dot(K.transpose(Z), (y_pred + tf.math.log(hs)) * event))
+        sum_exps = tf.matmul(Z, Hs * tf.math.exp(y_pred), transpose_a=True)
+        sig2b = self.sig2bs[0]
+        l1 = tf.reduce_sum(event_sums * tf.math.log(sig2b) - tf.math.lgamma(1 / sig2b) + tf.math.lgamma(1 / sig2b + event_sums))
+        l2 = tf.reduce_sum(-(1 / sig2b + event_sums) * tf.math.log(sum_exps * sig2b + 1))
+        l3 = tf.reduce_sum(tf.matmul(Z, (y_pred + tf.math.log(hs)) * event, transpose_a=True))
         return -(l1 + l2 + l3)
-    
-    def compute_output_shape(self, input_shape):
-        return input_shape
+
+    def compute_output_shape(self, *args, **kwargs):
+        return (None, 1)
 
     def call(self, y_true, y_pred, Z_idxs):
+        y_true = tf.cast(y_true, tf.float32)
         if self.mode == 'glmm':
-            self.add_loss(self.custom_loss_glm(y_true, y_pred, Z_idxs))
+            loss = self.custom_loss_glm(y_true, y_pred, Z_idxs)
         elif self.mode == 'survival':
-            self.add_loss(self.custom_loss_survival(y_true, y_pred, Z_idxs))
+            loss = self.custom_loss_survival(y_true, y_pred, Z_idxs)
         else:
-            self.add_loss(self.custom_loss_lm(y_true, y_pred, Z_idxs))
+            loss = self.custom_loss_lm(y_true, y_pred, Z_idxs)
+        self.add_loss(tf.reshape(loss, []))
         return y_pred

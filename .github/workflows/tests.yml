@@ -1,0 +1,46 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: py${{ matrix.python }} / ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", tf: "tensorflow==2.15.*", numpy: "numpy<2", label: "TF 2.15 (Keras 2)" }
+          - { python: "3.11", tf: "tensorflow==2.16.*", numpy: "numpy<2", label: "TF 2.16 (Keras 3)" }
+          - { python: "3.12", tf: "tensorflow==2.18.*", numpy: "numpy>=2", label: "TF 2.18, NumPy 2" }
+          - { python: "3.12", tf: "tensorflow", numpy: "numpy", label: "TF latest" }
+    env:
+      TF_CPP_MIN_LOG_LEVEL: "2"
+      PYTHONPATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # torch 2.16 breaks the gpytorch import (dkl/svdkl baselines); lift once gpytorch supports it
+          pip install "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
+          pip install "${{ matrix.tf }}" "${{ matrix.numpy }}" scipy pandas scikit-learn pyyaml pytest lifelines gpytorch
+          python -c "import tensorflow as tf, numpy, keras; print('TF', tf.__version__, 'Keras', keras.__version__, 'NumPy', numpy.__version__)"
+      - name: Unit tests
+        run: pytest -q
+      - name: Smoke-test every simulation config and method
+        run: python tools/smoke_configs.py

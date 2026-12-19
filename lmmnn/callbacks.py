@@ -77,7 +77,7 @@ class EarlyStoppingWithSigmasConvergence(Callback):
         # Initialize sigmas MA.
         self.sig2e_ma, _, self.sig2b_ma, _ = self.get_sigmas_ma_sd()
         # Initialize best loss
-        self.best_loss = np.Inf
+        self.best_loss = np.inf
 
     def get_sigmas_ma_sd(self):
         previous_sig2e = self.sig_hist['sig2e'][-self.ma_lag:]

@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 from collections import namedtuple
 from scipy import sparse
-from scipy.spatial.kdtree import distance_matrix
+from scipy.spatial import distance_matrix
 from sklearn.model_selection import train_test_split
 from scipy.spatial.distance import pdist, squareform
 
