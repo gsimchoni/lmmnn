@@ -27,6 +27,53 @@ def _clip_min(min_value):
     return _Clip(min_value)
 
 
+def glmm_laplace_nll(y_true, y_pred, Z_idxs, sig2bs, n_iter=20, out_dtype=tf.float32):
+    """Laplace approximation to the negative log-likelihood of a logistic GLMM
+    with one or more (possibly crossed) random intercepts, for one minibatch.
+
+    eta = y_pred + sum_k Z_k b_k, b_k ~ N(0, sig2bs[k] I). The random part
+    a = Z b ~ N(0, Sigma), Sigma = sum_k sig2bs[k] Z_k Z_k', is integrated out
+    with the Laplace approximation, found by Newton's method in observation space
+    (Rasmussen & Williams 2006, Algorithm 3.1), so neither D^-1 nor a per-level
+    design is needed. The Newton iterations are unrolled, so gradients include
+    the dependence of the mode on f and the variance components. This is the
+    quantity lme4::glmer(nAGQ = 1) evaluates (its deviance / 2). Computed in
+    float64 and returned as ``out_dtype``.
+    """
+    dtype = tf.float64
+    y = tf.reshape(tf.cast(y_true, dtype), [-1])
+    f = tf.reshape(tf.cast(y_pred, dtype), [-1])
+    n = tf.shape(y)[0]
+    Sigma = tf.zeros([n, n], dtype)
+    for k, Z_idx in enumerate(Z_idxs):
+        z = tf.reshape(Z_idx, [-1])
+        same = tf.cast(tf.equal(z[:, None], z[None, :]), dtype)
+        Sigma += tf.cast(sig2bs[k], dtype) * same
+    eye = tf.eye(n, dtype=dtype)
+
+    def factor(a):
+        p = tf.sigmoid(f + a)
+        W = p * (1 - p)
+        sW = tf.sqrt(W)
+        L = tf.linalg.cholesky(eye + sW[:, None] * Sigma * sW[None, :])
+        return p, W, sW, L
+
+    a = tf.zeros([n], dtype)
+    alpha = tf.zeros([n], dtype)
+    for _ in range(n_iter):
+        p, W, sW, L = factor(a)
+        b = W * a + (y - p)
+        v = tf.linalg.triangular_solve(L, (sW * tf.linalg.matvec(Sigma, b))[:, None], lower=True)
+        alpha = b - sW * tf.reshape(tf.linalg.triangular_solve(L, v, lower=True, adjoint=True), [-1])
+        a = tf.linalg.matvec(Sigma, alpha)
+    _, _, _, L = factor(a)
+    eta = f + a
+    nll = (0.5 * tf.reduce_sum(alpha * a)
+           - tf.reduce_sum(y * eta - tf.math.softplus(eta))
+           + tf.reduce_sum(tf.math.log(tf.linalg.diag_part(L))))
+    return tf.cast(nll, out_dtype)
+
+
 class NLL(Layer):
     """Negative Log Likelihood Loss Layer.
 
@@ -52,8 +99,11 @@ class NLL(Layer):
         if self.mode == 'slopes' and len(self.est_cors) > 0:
             self.rhos = self._weight('rhos', rhos, _Clip(-1.0, 1.0))
         if self.mode == 'glmm':
+            # one random intercept: 5-point Gauss-Hermite quadrature (as in the paper);
+            # several (crossed) random intercepts: Laplace approximation
             self.nGQ = 5
             self.x_ks, self.w_ks = np.polynomial.hermite.hermgauss(self.nGQ)
+            self.laplace_iters = 20
         if self.mode == 'survival':
             self.weibull_lambda = self._weight('weibull_lambda', weibull_init[0], _clip_min(1e-5))
             self.weibull_nu = self._weight('weibull_nu', weibull_init[1], _clip_min(1e-5))
@@ -134,8 +184,11 @@ class NLL(Layer):
         return 0.5 * tf.cast(N, tf.float32) * np.log(2 * np.pi) + 0.5 * loss1 + 0.5 * loss2
 
     def custom_loss_glm(self, y_true, y_pred, Z_idxs):
-        """Logistic random-intercept NLL via Gauss-Hermite quadrature, per cluster
-        in the minibatch, computed in log space with segment sums."""
+        """Logistic random-intercept NLL. One random intercept: Gauss-Hermite
+        quadrature per cluster in the minibatch, in log space with segment sums.
+        Several crossed random intercepts: Laplace approximation."""
+        if len(Z_idxs) > 1:
+            return glmm_laplace_nll(y_true, y_pred, Z_idxs, self.sig2bs, self.laplace_iters)
         Z_idx = tf.reshape(tf.cast(Z_idxs[0], tf.int64), [-1])
         seg = Z_idx - tf.reduce_min(Z_idx)
         n_seg = tf.cast(tf.reduce_max(seg) + 1, tf.int32)
